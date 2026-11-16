@@ -9,8 +9,49 @@ type PromiseTry = <T, A extends unknown[]>(
  * Promise.tryのPonyfill
  */
 const promiseTry: PromiseTry =
-  (Promise as unknown as { try?: PromiseTry }).try?.bind(Promise) ??
-  ((cb, ...args) => new Promise((resolve) => resolve(cb(...args))));
+  'try' in Promise && typeof Promise.try === 'function'
+    ? (Promise.try.bind(Promise) as PromiseTry)
+    : (cb, ...args) => new Promise((resolve) => resolve(cb(...args)));
+
+/**
+ * AbortSignal.anyのPonyfill
+ */
+const abortSignalAny =
+  'any' in AbortSignal && typeof AbortSignal.any === 'function'
+    ? (AbortSignal.any.bind(AbortSignal) as (
+        signals: Iterable<AbortSignal>,
+      ) => AbortSignal)
+    : (signals: Iterable<AbortSignal>): AbortSignal => {
+        const controller = new AbortController();
+
+        const signalList = Array.from(signals);
+
+        const abortedSignal = signalList.find((signal) => signal.aborted);
+
+        if (abortedSignal) {
+          controller.abort(abortedSignal.reason);
+          return controller.signal;
+        }
+
+        const cleanup = () => {
+          for (const signal of signalList) {
+            signal.removeEventListener('abort', onAbort);
+          }
+        };
+
+        const onAbort = (event: Event) => {
+          const signal = event.target as AbortSignal;
+
+          cleanup();
+          controller.abort(signal.reason);
+        };
+
+        for (const signal of signalList) {
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+
+        return controller.signal;
+      };
 
 const idPrefix = Math.random().toString(36).slice(2, 10).padEnd(8, '0');
 let idCounter = 0;
@@ -31,7 +72,6 @@ export interface IdBinding {
 export interface AttrBinding {
   index: number;
   name: string;
-  namespace: string | null;
   parts: string[];
 }
 export interface EventBinding {
@@ -152,7 +192,7 @@ function extractAttrAndEventBindings(
   const eventBindings: EventBinding[] = [];
 
   for (const [index, element] of elements.entries()) {
-    for (const { name, value, namespaceURI } of [...element.attributes]) {
+    for (const { name, value } of [...element.attributes]) {
       // ID参照の処理
       if (ID_REF_ATTRIBUTES.has(name)) {
         const parts = value.trim().split(WHITESPACE_REGEX);
@@ -167,7 +207,7 @@ function extractAttrAndEventBindings(
         }
 
         if (hasReferencedId) {
-          attrBindings.push({ index, name, namespace: namespaceURI, parts });
+          attrBindings.push({ index, name, parts });
           element.removeAttribute(name);
         }
       }
@@ -191,7 +231,7 @@ function extractAttrAndEventBindings(
  * コンポーネントインスタンスの初期化とDOMツリーの構築を行う
  */
 function initializeComponentInstance(
-  instance: TComponent<any, any>,
+  instance: TComponent,
   template: ParsedTemplate,
   componentName: string,
 ): Element {
@@ -256,16 +296,12 @@ function applyAttrBindings(
   elements: Element[],
   uidById: Map<string, string>,
 ) {
-  for (const { index, name, namespace, parts } of attrBindings) {
+  for (const { index, name, parts } of attrBindings) {
     const element = elements[index]!;
 
     const newValue = parts.map((part) => uidById.get(part) ?? part).join(' ');
 
-    if (namespace) {
-      element.setAttributeNS(namespace, name, newValue);
-    } else {
-      element.setAttribute(name, newValue);
-    }
+    element.setAttribute(name, newValue);
   }
 }
 
@@ -316,7 +352,7 @@ export type ConstructorArgs<Parent> = null extends Parent
  * - イベントハンドラは、プロトタイプ上のメソッドとして定義すること。
  */
 export class TComponent<
-  Parent extends TComponent | null = TComponent<any> | null,
+  Parent extends TComponent | null = TComponent<any, any> | null,
   RootElement extends Element = HTMLElement,
 > {
   static template = '<div></div>';
@@ -343,8 +379,8 @@ export class TComponent<
     return null;
   }
 
-  parent: Parent;
-  element: RootElement;
+  readonly parent: Parent;
+  readonly element: RootElement;
 
   #controller?: AbortController;
   #signal?: AbortSignal;
@@ -356,12 +392,12 @@ export class TComponent<
 
     this.parent = (params?.parent ?? null) as Parent;
     this.element = initializeComponentInstance(
-      this,
+      this as unknown as TComponent,
       getTemplate(ComponentClass),
       ComponentClass.name,
     ) as RootElement;
 
-    componentMap.set(this.element, this as any);
+    componentMap.set(this.element, this as unknown as TComponent);
   }
 
   get signal(): AbortSignal {
@@ -369,11 +405,11 @@ export class TComponent<
       this.#controller = new AbortController();
       const parentSignal = this.parent?.signal;
       this.#signal = parentSignal
-        ? AbortSignal.any([this.#controller.signal, parentSignal])
+        ? abortSignalAny([this.#controller.signal, parentSignal])
         : this.#controller.signal;
       if (this.#destroyed) this.#controller.abort();
     }
-    return this.#signal!;
+    return this.#signal;
   }
 
   /**
