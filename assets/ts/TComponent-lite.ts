@@ -105,9 +105,6 @@ const ID_REF_ATTRIBUTES = new Set([
   'itemref',
 ]);
 
-const EVENT_ATTR_REGEX = /^on[a-z]+$/;
-const WHITESPACE_REGEX = /\s+/;
-
 const templateCache = new WeakMap<typeof TComponent, ParsedTemplate>();
 
 /**
@@ -195,7 +192,7 @@ function extractAttrAndEventBindings(
     for (const { name, value } of [...element.attributes]) {
       // ID参照の処理
       if (ID_REF_ATTRIBUTES.has(name)) {
-        const parts = value.trim().split(WHITESPACE_REGEX);
+        const parts = value.trim().split(/\s+/);
 
         let hasReferencedId = false;
         for (const part of parts) {
@@ -213,7 +210,9 @@ function extractAttrAndEventBindings(
       }
 
       // イベントバインディングの処理
-      if (EVENT_ATTR_REGEX.test(name)) {
+      // on で始まる属性は、標準属性・カスタム属性を問わずすべてイベントハンドラとして扱う。
+      // 現時点で除外すべき標準属性はないが、例外が出た場合は除外リストで対応する。
+      if (name.startsWith('on')) {
         eventBindings.push({
           index,
           type: name.slice(2),
@@ -317,23 +316,22 @@ function applyEventBindings(
   for (const { index, type, handler } of eventBindings) {
     const element = elements[index]!;
 
-    element.addEventListener(
-      type,
-      (event) => {
-        promiseTry(() => {
-          const fn = (instance as any)[handler];
-          if (typeof fn !== 'function') {
-            throw new Error(
-              `${componentName}: handler "${handler}" is not a function`,
-            );
-          }
-          return fn.call(instance, event);
-        }).catch((error) => {
-          instance.onerror(error);
-        });
-      },
-      { signal: instance.signal },
-    );
+    // 要素と同じ寿命でGCされるため、signal での解除は行わない（不必要な signal 生成をしない）
+    element.addEventListener(type, (event) => {
+      if (instance.destroyed) return;
+
+      promiseTry(() => {
+        const fn = (instance as any)[handler];
+        if (typeof fn !== 'function') {
+          throw new Error(
+            `${componentName}: handler "${handler}" is not a function`,
+          );
+        }
+        return fn.call(instance, event);
+      }).catch((error) => {
+        instance.onerror(error);
+      });
+    });
   }
 }
 
