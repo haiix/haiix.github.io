@@ -81,7 +81,7 @@ export interface EventBinding {
 }
 
 export interface ParsedTemplate {
-  rootElement: Element;
+  root: DocumentFragment;
   idBindings: IdBinding[];
   attrBindings: AttrBinding[];
   eventBindings: EventBinding[];
@@ -116,8 +116,8 @@ function getTemplate(ComponentClass: typeof TComponent): ParsedTemplate {
     return cached;
   }
 
-  const rootElement = createAndValidateRootElement(ComponentClass);
-  const elements = [rootElement, ...rootElement.querySelectorAll('*')];
+  const root = createAndValidateRoot(ComponentClass);
+  const elements = root.querySelectorAll('*');
 
   const { idBindings, bindingById } = extractIdBindings(
     elements,
@@ -129,7 +129,7 @@ function getTemplate(ComponentClass: typeof TComponent): ParsedTemplate {
   );
 
   const parsedTemplate: ParsedTemplate = {
-    rootElement,
+    root,
     idBindings,
     attrBindings,
     eventBindings,
@@ -140,27 +140,53 @@ function getTemplate(ComponentClass: typeof TComponent): ParsedTemplate {
 }
 
 /**
- * テンプレートを生成し、ルート要素が1つであるかを検証する
+ * テンプレートを生成し、追加のルート要素にIDがあることを検証する
  */
-function createAndValidateRootElement(
+function createAndValidateRoot(
   ComponentClass: typeof TComponent,
-): Element {
+): DocumentFragment {
   const template = document.createElement('template');
-  template.innerHTML = ComponentClass.template;
-
-  if (template.content.childElementCount !== 1) {
-    throw new Error(
-      `${ComponentClass.name}: template must have exactly one root element`,
-    );
+  const root = template.content;
+  const context = ComponentClass.templateContext;
+  if (context === 'html') {
+    template.innerHTML = ComponentClass.template;
+  } else {
+    const doc = root.ownerDocument;
+    const wrapper =
+      context === 'svg'
+        ? doc.createElementNS('http://www.w3.org/2000/svg', 'svg')
+        : doc.createElementNS('http://www.w3.org/1998/Math/MathML', 'math');
+    wrapper.innerHTML = ComponentClass.template;
+    while (wrapper.firstChild) root.appendChild(wrapper.firstChild);
   }
 
-  return template.content.firstElementChild!;
+  if (!root.firstElementChild) {
+    throw new Error(
+      `${ComponentClass.name}: template must have at least one root element`,
+    );
+  }
+  for (
+    let element = root.firstElementChild.nextElementSibling;
+    element;
+    element = element.nextElementSibling
+  ) {
+    if (!element.getAttribute('id')?.trim()) {
+      throw new Error(
+        `${ComponentClass.name}: additional root elements must have an id`,
+      );
+    }
+  }
+
+  return root;
 }
 
 /**
  * IDバインディングを抽出し、重複チェックや要素からの属性削除を行う
  */
-function extractIdBindings(elements: Element[], componentName: string) {
+function extractIdBindings(
+  elements: NodeListOf<Element>,
+  componentName: string,
+) {
   const bindingById = new Map<string, IdBinding>();
 
   for (const [index, element] of elements.entries()) {
@@ -182,7 +208,7 @@ function extractIdBindings(elements: Element[], componentName: string) {
  * 属性参照およびイベントハンドラバインディングを抽出する
  */
 function extractAttrAndEventBindings(
-  elements: Element[],
+  elements: NodeListOf<Element>,
   bindingById: Map<string, IdBinding>,
 ) {
   const attrBindings: AttrBinding[] = [];
@@ -233,9 +259,9 @@ function initializeComponentInstance(
   instance: TComponent,
   template: ParsedTemplate,
   componentName: string,
-): Element {
-  const rootElement = document.importNode(template.rootElement, true);
-  const elements = [rootElement, ...rootElement.querySelectorAll('*')];
+): DocumentFragment {
+  const root = document.importNode(template.root, true);
+  const elements = root.querySelectorAll('*');
 
   const uidById = applyIdBindings(
     template.idBindings,
@@ -246,7 +272,7 @@ function initializeComponentInstance(
   applyAttrBindings(template.attrBindings, elements, uidById);
   applyEventBindings(template.eventBindings, elements, instance, componentName);
 
-  return rootElement;
+  return root;
 }
 
 /**
@@ -254,7 +280,7 @@ function initializeComponentInstance(
  */
 function applyIdBindings(
   idBindings: IdBinding[],
-  elements: Element[],
+  elements: NodeListOf<Element>,
   instance: TComponent,
   componentName: string,
 ) {
@@ -292,7 +318,7 @@ function applyIdBindings(
  */
 function applyAttrBindings(
   attrBindings: AttrBinding[],
-  elements: Element[],
+  elements: NodeListOf<Element>,
   uidById: Map<string, string>,
 ) {
   for (const { index, name, parts } of attrBindings) {
@@ -309,7 +335,7 @@ function applyAttrBindings(
  */
 function applyEventBindings(
   eventBindings: EventBinding[],
-  elements: Element[],
+  elements: NodeListOf<Element>,
   instance: TComponent,
   componentName: string,
 ) {
@@ -354,6 +380,7 @@ export class TComponent<
   RootElement extends Element = HTMLElement,
 > {
   static template = '<div></div>';
+  static templateContext: 'html' | 'svg' | 'mathml' = 'html';
 
   static from<T extends TComponent<any, any>>(
     this: ConstructorOf<T>,
@@ -389,13 +416,16 @@ export class TComponent<
     const params = args[0] as { parent?: Parent } | undefined;
 
     this.parent = (params?.parent ?? null) as Parent;
-    this.element = initializeComponentInstance(
-      this as unknown as TComponent,
+    const instance = this as unknown as TComponent;
+    const root = initializeComponentInstance(
+      instance,
       getTemplate(ComponentClass),
       ComponentClass.name,
-    ) as RootElement;
-
-    componentMap.set(this.element, this as unknown as TComponent);
+    );
+    this.element = root.firstElementChild as RootElement;
+    for (const element of root.children) componentMap.set(element, instance);
+    // 各ルートを親のない状態で利用者に渡す。
+    root.replaceChildren();
   }
 
   get signal(): AbortSignal {
@@ -421,7 +451,8 @@ export class TComponent<
   /**
    * コンポーネントを破棄します。
    *
-   * 内部のsignalをabortし、ルート要素をDOMから取り除きます。
+   * 内部のsignalをabortし、elementのみを直接DOMから取り除きます。
+   * 外部に配置した追加ルートは利用者が削除してください。
    * 破棄済みの場合は何もしません。
    *
    * このメソッドはオーバーライドしないでください。
